@@ -1,16 +1,19 @@
 use anyhow::Context;
 use ironposh_async::HttpClient;
 use ironposh_client_core::connector::{
+    auth_sequence::SspiAuthSequence,
     authenticator::SecContextMaybeInit,
     conntion_pool::TrySend,
     conntion_pool::{ConnectionId, SecContextInited},
     http::HttpRequestAction,
     http::{HttpBody, HttpRequest, HttpResponse, HttpResponseTargeted, Method},
+    NetworkProtocol, NetworkRequest,
 };
 use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info, instrument};
 
 pub struct ReqwestHttpClient {
@@ -175,11 +178,28 @@ impl HttpClient for ReqwestHttpClient {
                     let init =
                         match seq.try_init_sec_context(auth_response.as_ref(), &mut holder)? {
                             SecContextMaybeInit::Initialized(sec) => sec,
-                            SecContextMaybeInit::RunGenerator { .. } => {
-                                // For async client, we don't implement KDC communication yet
-                                return Err(anyhow::anyhow!(
-                                    "KDC generator not implemented in async client"
-                                ));
+                            SecContextMaybeInit::RunGenerator {
+                                mut packet,
+                                mut generator_holder,
+                            } => {
+                                info!("running generator for KDC communication");
+                                loop {
+                                    let kdc_resp = send_kdc_packet_async(packet)
+                                        .await
+                                        .context(
+                                            "failed to send packet to KDC during authentication",
+                                        )?;
+                                    match SspiAuthSequence::resume(generator_holder, kdc_resp)? {
+                                        SecContextMaybeInit::RunGenerator {
+                                            packet: p2,
+                                            generator_holder: g2,
+                                        } => {
+                                            packet = p2;
+                                            generator_holder = g2;
+                                        }
+                                        SecContextMaybeInit::Initialized(sec) => break sec,
+                                    }
+                                }
                             }
                         };
 
@@ -226,4 +246,78 @@ impl HttpClient for ReqwestHttpClient {
             }
         }
     }
+}
+
+/// Send a network packet to the Kerberos KDC and return the response (async).
+#[instrument(
+    name = "kerberos.send_packet_async",
+    level = "info",
+    skip(packet),
+    fields(protocol = ?packet.protocol, url = %packet.url, data_len = packet.data.len()),
+    err
+)]
+async fn send_kdc_packet_async(packet: NetworkRequest) -> anyhow::Result<Vec<u8>> {
+    match packet.protocol {
+        NetworkProtocol::Tcp => send_kdc_tcp_async(packet).await,
+        other => Err(anyhow::anyhow!("{other:?} protocol not implemented for KDC")),
+    }
+}
+
+/// Send a packet via TCP to the Kerberos KDC (async equivalent of sync `send_tcp_packet`).
+#[instrument(
+    name = "kerberos.tcp_async",
+    level = "info",
+    skip(packet),
+    fields(host = packet.url.host_str(), port = packet.url.port()),
+    err
+)]
+async fn send_kdc_tcp_async(packet: NetworkRequest) -> anyhow::Result<Vec<u8>> {
+    let host = packet
+        .url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Missing host in KDC URL"))?;
+    let port = packet
+        .url
+        .port()
+        .ok_or_else(|| anyhow::anyhow!("Missing port in KDC URL"))?;
+
+    info!("establishing async TCP connection to KDC");
+
+    let mut stream = tokio::net::TcpStream::connect((host, port))
+        .await
+        .context("failed to establish TCP connection to KDC")?;
+
+    stream
+        .write_all(&packet.data)
+        .await
+        .context("failed to write packet data to KDC")?;
+
+    stream
+        .flush()
+        .await
+        .context("failed to flush TCP stream to KDC")?;
+
+    info!("packet sent, waiting for KDC response");
+
+    // Read the response length (4 bytes, big-endian)
+    let response_len = stream
+        .read_u32()
+        .await
+        .context("failed to read response length from KDC")? as usize;
+
+    // Read the response data, including the length prefix
+    let mut response_data = vec![0u8; response_len + 4];
+    response_data[..4].copy_from_slice(&(response_len as u32).to_be_bytes());
+
+    stream
+        .read_exact(&mut response_data[4..])
+        .await
+        .context("failed to read response data from KDC")?;
+
+    info!(
+        response_len = response_data.len(),
+        "received response from KDC"
+    );
+
+    Ok(response_data)
 }

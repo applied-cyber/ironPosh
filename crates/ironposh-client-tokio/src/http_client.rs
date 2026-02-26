@@ -25,7 +25,7 @@ impl ReqwestHttpClient {
         info!(
             connect_timeout_secs = 30,
             read_timeout_secs = 60,
-            "initializing ReqwestHttpClient with native-tls"
+            "initializing ReqwestHttpClient with rustls"
         );
         Self {
             clients_by_conn: Mutex::new(HashMap::new()),
@@ -34,7 +34,7 @@ impl ReqwestHttpClient {
 
     fn build_client() -> Client {
         reqwest::Client::builder()
-            .use_native_tls()
+            .use_rustls_tls()
             // IMPORTANT: keep each logical `ConnectionId` on its own reqwest client to
             // reduce the chance of SSPI contexts being mixed across TCP connections.
             .pool_max_idle_per_host(1)
